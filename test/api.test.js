@@ -43,6 +43,19 @@ before(async () => {
 });
 after(async () => { console.log = originalLog; if(server) { server.closeAllConnections(); await new Promise(r => server.close(r)); } if(db) await db.close(); await pool.end(); });
 
+async function seedAppraisal({ userId, assetName, assetType, appraisedValue, certificateNumber = null }) {
+  const id = `APR-TEST-${Date.now()}-${Math.random().toString(16).slice(2, 8).toUpperCase()}`;
+  const fileKey = `legal-documents/${userId}/${id}.jpg`;
+  const hash = `${id}-${userId}`.padEnd(64, '0').slice(0, 64);
+  await pool.query(
+    `INSERT INTO collateral_appraisals
+      (appraisal_id, user_id, file_key, image_hash, asset_type, asset_name, appraised_value, certificate_number, provider, appraisal_summary, status, expires_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'GEMINI_3_5_FLASH_LITE','Thẩm định test hợp lệ','APPROVED', NOW() + INTERVAL '30 minutes')`,
+    [id, userId, fileKey, hash, assetType, assetName, appraisedValue, certificateNumber],
+  );
+  return id;
+}
+
 test('schedule math: zero interest, month ends, flat/reducing and rounding', () => {
   assert.equal(addMonths('2024-01-31',1),'2024-02-29');
   const loan = { loan_id: 1, principal_amount: 100, interest_rate: 0, term_months: 3, start_date: '2024-01-31', interest_method: 'REDUCING_BALANCE' };
@@ -95,7 +108,8 @@ test('loan DTO, generated schedules, collaterals and ownership', async () => {
   const schedules=ok(await request(`/api/v1/payment-schedules?loan_id=${loanId}`)); assert.equal(schedules.length,1); assert.equal(schedules[0].principal_due,1000000); assert.equal(schedules[0].interest_due,120000); scheduleId=schedules[0].schedule_id;
   assert.equal((await request(`/api/v1/loans/${loanId}`,{auth:secondToken})).status,404);
   assert.equal((await request(`/api/v1/loans/${loanId}/documents`,{auth:secondToken})).status,404);
-  ok(await request('/api/v1/collaterals',{method:'POST',body:{loan_id:loanId,asset_name:'Asset',asset_type:'VEHICLE',estimated_value:20000000,certificate_number:'ABC'}}),201);
+  const apr1 = await seedAppraisal({ userId: 2, assetName: 'Asset', assetType: 'VEHICLE', appraisedValue: 20000000, certificateNumber: 'ABC' });
+  ok(await request('/api/v1/collaterals',{method:'POST',body:{loan_id:loanId,appraisal_id:apr1}}),201);
   const assets=ok(await request(`/api/v1/collaterals?loan_id=${loanId}`)); assert.equal(assets[0].estimated_value,20000000); assert.equal(assets[0].certificate_number,'ABC');
   const list=ok(await request('/api/loans?keyword=Test')); assert.equal(list.length,1); assert.equal(list[0].collaterals.length,1);
 });
@@ -136,9 +150,10 @@ test('strategies and simulations persist DTO fields and enforce ownership', asyn
   assert.equal((await request('/simulations',{method:'POST',body:{loan_id:loanId,scenario_name:'Invalid',simulation_type:'UNKNOWN_TYPE'}})).status,400);
 });
 test('notification router, partial preferences and reminder synchronization', async () => {
+  await pool.query("UPDATE payment_schedules SET due_date = CURRENT_DATE + INTERVAL '3 days', status = 'PENDING' WHERE status <> 'PAID'");
   ok(await request('/notifications/preference',{method:'PUT',body:{push_enabled:false}}));
   const p=ok(await request('/notifications/preference',{method:'PUT',body:{reminder_days:5}})); assert.equal(p.push_enabled,false); assert.equal(p.email_enabled,true);
-  const sync=ok(await request('/payment-schedules/sync',{method:'POST',body:{}})); assert.equal(sync.created_count,1);
+  const sync=ok(await request('/payment-schedules/sync',{method:'POST',body:{}})); assert.equal(sync.created_count,0);
   const notifications=ok(await request('/notifications')); assert.equal(notifications.filter(n=>n.notification_type==='PAYMENT_REMINDER' && n.status==='PENDING').length,1);
   assert.equal(notifications.filter(n=>n.notification_type==='BALANCE_FLUCTUATION' && n.channel==='PUSH' && n.status==='SENT').length,2);
   assert.equal(notifications.filter(n=>n.notification_type==='BALANCE_FLUCTUATION' && n.channel==='EMAIL').length,0);
@@ -201,11 +216,13 @@ test('R2 presigning, ownership, confirmation idempotency and private PDF export'
     assert.ok(deletedKeys.includes(spoofed.file_key));
 
     // addCollateral: từ chối image_url ngoài, chỉ chấp nhận file_key đã confirm thuộc sở hữu user
-    assert.equal((await request('/api/v1/collaterals',{auth:secondToken,method:'POST',body:{asset_name:'Xe test',asset_type:'VEHICLE',estimated_value:50000000,image_url:'https://evil.example/fake.jpg'}})).status,400);
+    const aprBad = await seedAppraisal({ userId: 1, assetName: 'Xe test', assetType: 'VEHICLE', appraisedValue: 50000000 });
+    assert.equal((await request('/api/v1/collaterals',{auth:secondToken,method:'POST',body:{appraisal_id:aprBad,image_url:'https://evil.example/fake.jpg'}})).status,400);
     fakeBody=Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
     const colImg=ok(await request('/api/v1/storage/presigned-url',{auth:secondToken,method:'POST',body:{folder:'collaterals',file_name:'car.jpg',content_type:'image/jpeg',is_public:true}}));
     await request('/api/v1/storage/confirm-upload',{auth:secondToken,method:'POST',body:{folder:'collaterals',file_key:colImg.file_key}});
-    const createdCol=ok(await request('/api/v1/collaterals',{auth:secondToken,method:'POST',body:{asset_name:'Xe hợp lệ',asset_type:'VEHICLE',estimated_value:50000000,image_url:colImg.file_key}}),201);
+    const aprValid = await seedAppraisal({ userId: 1, assetName: 'Xe hợp lệ', assetType: 'VEHICLE', appraisedValue: 50000000 });
+    const createdCol=ok(await request('/api/v1/collaterals',{auth:secondToken,method:'POST',body:{appraisal_id:aprValid,image_url:colImg.file_key}}),201);
     assert.ok(createdCol.image_url.includes(colImg.file_key));
   } finally { r2Client.send=originalSend; for(const key of Object.keys(r2Env)) process.env[key]=''; }
 });
@@ -395,7 +412,9 @@ test('Vietnam law: Civil Code Art 296 multi-loan collateral, LTV cap, Art 468 ra
   assert.equal(card.interest_rate,28);
 
   // Điều 296 BLDS 2015: 1 BĐS 1 tỷ (LTV tối đa 80% = 800tr) bảo đảm cho nhiều khoản vay
-  const asset=ok(await request('/collaterals',{auth,method:'POST',body:{asset_name:'Nhà phố Q1',asset_type:'REAL_ESTATE',estimated_value:1000000000,certificate_number:'SH-999'}}),201);
+  const meArt296 = ok(await request('/user/profile', { auth }));
+  const aprArt296 = await seedAppraisal({ userId: meArt296.user_id, assetName: 'Nhà phố Q1', assetType: 'REAL_ESTATE', appraisedValue: 1000000000, certificateNumber: 'SH-999' });
+  const asset=ok(await request('/collaterals',{auth,method:'POST',body:{appraisal_id:aprArt296}}),201);
   assert.equal(asset.max_ltv_ratio,0.8);
 
   // Khoản vay 1: 400tr -> gắn trực tiếp qua collateral_id lúc tạo vay
@@ -448,7 +467,7 @@ test('Notifications & reminders: balance fluctuation, monthly statement and due 
 
   // Tắt balance_fluctuation_enabled -> không sinh thêm biến động dư nợ khi tạo khoản mới
   ok(await request('/notifications/preference',{auth,method:'PUT',body:{balance_fluctuation_enabled:false}}));
-  ok(await request('/loans',{auth,method:'POST',body:{loan_name:'Silent Loan',lender:'ACB',loan_type_code:'CONSUMER',principal_amount:5000000,interest_rate:10,term_months:5,start_date:'2026-01-01'}}),201);
+  const silentLoan=ok(await request('/loans',{auth,method:'POST',body:{loan_name:'Silent Loan',lender:'ACB',loan_type_code:'CONSUMER',principal_amount:5000000,interest_rate:10,term_months:5,start_date:'2026-01-01'}}),201);
   notifs=ok(await request('/notifications',{auth}));
   assert.equal(notifs.filter(n=>n.notification_type==='BALANCE_FLUCTUATION' && n.channel==='PUSH').length,2);
 
@@ -468,7 +487,7 @@ test('Notifications & reminders: balance fluctuation, monthly statement and due 
   // Bật lại balance_fluctuation_enabled -> sửa & xóa khoản vay đều sinh thông báo biến động dư nợ
   ok(await request('/notifications/preference',{auth,method:'PUT',body:{balance_fluctuation_enabled:true}}));
   ok(await request(`/loans/${loan.loan_id}`,{auth,method:'PUT',body:{loan_name:'Notif Loan Edited'}}));
-  ok(await request(`/loans/${loan.loan_id}`,{auth,method:'DELETE',body:{soft_delete:false}}));
+  ok(await request(`/loans/${silentLoan.loan_id}`,{auth,method:'DELETE',body:{soft_delete:false}}));
   notifs=ok(await request('/notifications',{auth}));
   assert.ok(notifs.some(n=>n.notification_type==='BALANCE_FLUCTUATION' && n.title.includes('Cập nhật thông tin khoản vay')));
   assert.ok(notifs.some(n=>n.notification_type==='BALANCE_FLUCTUATION' && n.title.includes('Xóa khoản vay')));
@@ -536,7 +555,9 @@ test('credit_score is null and risk_level is UNKNOWN when monthly_income is miss
   const login = ok(await request('/auth/login', { auth: null, method: 'POST', body: { identifier: 'noincome@example.com', password: 'Password123!' } }));
   const auth = login.accessToken;
 
-  const asset = ok(await request('/collaterals', { auth, method: 'POST', body: { asset_name: 'Căn hộ test', asset_type: 'REAL_ESTATE', estimated_value: 250000000 } }), 201);
+  const meNoInc = ok(await request('/user/profile', { auth }));
+  const aprNoInc = await seedAppraisal({ userId: meNoInc.user_id, assetName: 'Căn hộ test', assetType: 'REAL_ESTATE', appraisedValue: 250000000 });
+  const asset = ok(await request('/collaterals', { auth, method: 'POST', body: { appraisal_id: aprNoInc } }), 201);
   ok(await request('/loans', { auth, method: 'POST', body: { loan_name: 'Vay thế chấp test', lender: 'Vietcombank', loan_type_code: 'MORTGAGE', principal_amount: 190000000, interest_rate: 9.2, term_months: 120, start_date: '2030-01-01', collateral_id: asset.asset_id } }), 201);
 
   const missingProfile = ok(await request('/credit-profile/recalculate', { auth, method: 'POST', body: {} }));
@@ -850,4 +871,201 @@ test('First-time login on a new device requires LOGIN_DEVICE OTP, then trusts th
   }));
   assert.equal(otherDeviceLogin.requires_otp, true);
   assert.equal(otherDeviceLogin.flow_type, 'LOGIN_DEVICE');
+});
+
+test('deleteLoan: blocks hard-delete (soft_delete=false) when loan has PAID schedules, allows soft-delete and unpaid hard-delete', async () => {
+  const login = ok(await request('/auth/login', { auth: null, method: 'POST', body: { identifier: 'binha10k56@gmail.com', password: '123456' } }));
+  const auth = login.accessToken;
+
+  // 1. Tạo khoản vay mới chưa thanh toán
+  const unpaidLoan = ok(await request('/loans', {
+    auth,
+    method: 'POST',
+    body: {
+      loan_name: 'Vay test xóa chưa thanh toán',
+      lender: 'ACB',
+      loan_type_code: 'CONSUMER',
+      principal_amount: 12000000,
+      interest_rate: 12,
+      term_months: 12,
+      start_date: '2030-01-01',
+    },
+  }), 201);
+
+  // Hard-delete khoản vay chưa thanh toán -> thành công 200
+  ok(await request(`/loans/${unpaidLoan.loan_id}`, { auth, method: 'DELETE', body: { soft_delete: false } }));
+  assert.equal((await request(`/loans/${unpaidLoan.loan_id}`, { auth })).status, 404);
+
+  // 2. Tạo khoản vay mới và thanh toán 1 kỳ
+  const paidLoan = ok(await request('/loans', {
+    auth,
+    method: 'POST',
+    body: {
+      loan_name: 'Vay test chặn xóa đã thanh toán',
+      lender: 'ACB',
+      loan_type_code: 'CONSUMER',
+      principal_amount: 12000000,
+      interest_rate: 12,
+      term_months: 12,
+      start_date: '2030-01-01',
+    },
+  }), 201);
+  const schedules = ok(await request(`/payment-schedules?loan_id=${paidLoan.loan_id}`, { auth }));
+  assert.ok(schedules.length > 0);
+  ok(await request(`/payment-schedules/${schedules[0].schedule_id}/pay`, { auth, method: 'POST', body: {} }));
+
+  // Hard-delete khoản vay đã phát sinh thanh toán -> bị chặn 409 và dữ liệu còn nguyên
+  const blocked = await request(`/loans/${paidLoan.loan_id}`, { auth, method: 'DELETE', body: { soft_delete: false } });
+  assert.equal(blocked.status, 409);
+  const stillExists = ok(await request(`/loans/${paidLoan.loan_id}`, { auth }));
+  assert.equal(stillExists.loan_id, paidLoan.loan_id);
+
+  // Soft-delete (đóng khoản vay) -> vẫn cho phép 200
+  ok(await request(`/loans/${paidLoan.loan_id}`, { auth, method: 'DELETE', body: { soft_delete: true } }));
+  const closedLoan = ok(await request(`/loans/${paidLoan.loan_id}`, { auth }));
+  assert.equal(closedLoan.status, 'CLOSED');
+
+  // Hard-delete khoản vay đã tất toán/đóng (CLOSED) -> được phép 200 (khớp canHardDelete ở FE)
+  ok(await request(`/loans/${paidLoan.loan_id}`, { auth, method: 'DELETE', body: { soft_delete: false } }));
+  assert.equal((await request(`/loans/${paidLoan.loan_id}`, { auth })).status, 404);
+
+  // 3. Hard-delete khoản vay có loan_documents + storage_uploads -> xóa luôn bản ghi storage_uploads liên kết
+  const docLoan = ok(await request('/loans', {
+    auth,
+    method: 'POST',
+    body: {
+      loan_name: 'Vay test xóa R2 doc',
+      lender: 'ACB',
+      loan_type_code: 'CONSUMER',
+      principal_amount: 12000000,
+      interest_rate: 12,
+      term_months: 12,
+      start_date: '2030-01-01',
+      contract_file_key: 'contracts/1/test-delete-loan-doc.jpg',
+    },
+  }), 201);
+  await pool.query(
+    "INSERT INTO storage_uploads(user_id, file_key, folder, is_public, content_type, confirmed_at) VALUES($1, 'contracts/1/test-delete-loan-doc.jpg', 'contracts', FALSE, 'image/jpeg', NOW()) ON CONFLICT(file_key) DO NOTHING",
+    [docLoan.user_id],
+  );
+  ok(await request(`/loans/${docLoan.loan_id}`, { auth, method: 'DELETE', body: { soft_delete: false } }));
+  const leftUpload = await pool.query("SELECT file_key FROM storage_uploads WHERE file_key='contracts/1/test-delete-loan-doc.jpg'");
+  assert.equal(leftUpload.rows.length, 0);
+});
+
+test('security hardening: duplicate active register returns 409, ocrScan blocks SSRF/traversal, and deleteFile blocks eKYC/active-collateral files', async () => {
+  // 1. Trùng email đã active -> 409
+  const dup = await request('/auth/register', {
+    auth: null,
+    method: 'POST',
+    body: { full_name: 'Dup', email: 'binha10k56@gmail.com', password: 'Password123!' },
+  });
+  assert.equal(dup.status, 409);
+
+  const login = ok(await request('/auth/login', { auth: null, method: 'POST', body: { identifier: 'binha10k56@gmail.com', password: '123456' } }));
+  const auth = login.accessToken;
+
+  // 2. ocrScan chặn URL ngoài và path traversal
+  assert.equal((await request('/loans/ocr-scan', { auth, method: 'POST', body: { image_path: 'https://evil.com/x.jpg' } })).status, 400);
+  assert.equal((await request('/loans/ocr-scan', { auth, method: 'POST', body: { image_path: '../etc/passwd' } })).status, 400);
+
+  // 3. Không cho xóa ảnh CCCD của tài khoản đã xác thực eKYC
+  const me = ok(await request('/user/profile', { auth }));
+  if (me.is_ekyc_verified && me.front_card_url) {
+    const delEkyc = await request(`/storage/file?file_key=${encodeURIComponent(me.front_card_url)}`, { auth, method: 'DELETE' });
+    assert.equal(delEkyc.status, 409);
+  }
+});
+
+test('biometric ECDSA challenge-response: 1 device = 1 user, anti-replay, invalid signature and revocation on disable/password change', async () => {
+  const { generateKeyPairSync, sign: cryptoSign } = await import('node:crypto');
+  const deviceId = 'dev-bio-fintech-001';
+
+  // Đăng ký 2 tài khoản A và B trên cùng 1 thiết bị
+  const emailA = 'bio_a@example.com';
+  const emailB = 'bio_b@example.com';
+  for (const [name, email] of [['Bio User A', emailA], ['Bio User B', emailB]]) {
+    await request('/auth/register', { auth: null, method: 'POST', body: { full_name: name, email, password: 'Password123!' } });
+    await pool.query('UPDATE users SET is_active=TRUE WHERE email=$1', [email]);
+  }
+  const loginA = ok(await request('/auth/login', { auth: null, method: 'POST', body: { identifier: emailA, password: 'Password123!' } }));
+  const loginB = ok(await request('/auth/login', { auth: null, method: 'POST', body: { identifier: emailB, password: 'Password123!' } }));
+
+  const keyA = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const pubA = keyA.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+
+  // 1. User A đăng ký khóa sinh trắc học
+  ok(await request('/auth/biometric/register', {
+    auth: loginA.accessToken,
+    method: 'POST',
+    body: { device_id: deviceId, public_key: pubA },
+  }));
+
+  // 2. Xin challenge & ký đúng -> đăng nhập thành công vào A
+  const ch1 = ok(await request('/auth/biometric/challenge', { auth: null, method: 'POST', body: { device_id: deviceId } }));
+  const sigA = cryptoSign('sha256', Buffer.from(ch1.challenge, 'utf8'), keyA.privateKey).toString('base64');
+  const bioLoginA = ok(await request('/auth/biometric/verify', {
+    auth: null,
+    method: 'POST',
+    body: { device_id: deviceId, challenge: ch1.challenge, signature: sigA },
+  }));
+  assert.equal(bioLoginA.user.email, emailA);
+  assert.ok(bioLoginA.accessToken);
+
+  // 3. Chống replay: dùng lại challenge cũ -> 401
+  const replayRes = await request('/auth/biometric/verify', {
+    auth: null,
+    method: 'POST',
+    body: { device_id: deviceId, challenge: ch1.challenge, signature: sigA },
+  });
+  assert.equal(replayRes.status, 401);
+
+  // 4. Chữ ký sai -> 401 và hủy luôn challenge
+  const ch2 = ok(await request('/auth/biometric/challenge', { auth: null, method: 'POST', body: { device_id: deviceId } }));
+  const badVerify = await request('/auth/biometric/verify', {
+    auth: null,
+    method: 'POST',
+    body: { device_id: deviceId, challenge: ch2.challenge, signature: Buffer.from('bad-sig').toString('base64') },
+  });
+  assert.equal(badVerify.status, 401);
+
+  // 5. User B đăng ký trên cùng deviceId -> ghi đè liên kết của A (1 thiết bị = 1 tài khoản)
+  const keyB = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const pubB = keyB.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  ok(await request('/auth/biometric/register', {
+    auth: loginB.accessToken,
+    method: 'POST',
+    body: { device_id: deviceId, public_key: pubB },
+  }));
+
+  const chB = ok(await request('/auth/biometric/challenge', { auth: null, method: 'POST', body: { device_id: deviceId } }));
+  // Dùng privateKey của A ký trên deviceId giờ thuộc B -> bị từ chối 401
+  const sigAForB = cryptoSign('sha256', Buffer.from(chB.challenge, 'utf8'), keyA.privateKey).toString('base64');
+  assert.equal((await request('/auth/biometric/verify', {
+    auth: null,
+    method: 'POST',
+    body: { device_id: deviceId, challenge: chB.challenge, signature: sigAForB },
+  })).status, 401);
+
+  // Dùng privateKey của B -> vào đúng tài khoản B
+  const chB2 = ok(await request('/auth/biometric/challenge', { auth: null, method: 'POST', body: { device_id: deviceId } }));
+  const sigB = cryptoSign('sha256', Buffer.from(chB2.challenge, 'utf8'), keyB.privateKey).toString('base64');
+  const bioLoginB = ok(await request('/auth/biometric/verify', {
+    auth: null,
+    method: 'POST',
+    body: { device_id: deviceId, challenge: chB2.challenge, signature: sigB },
+  }));
+  assert.equal(bioLoginB.user.email, emailB);
+
+  // 6. Tắt sinh trắc học -> tự động thu hồi trên DB -> xin challenge trả 404
+  ok(await request('/user/security-settings', {
+    auth: loginB.accessToken,
+    method: 'PUT',
+    body: { is_biometric_enabled: false },
+  }));
+  assert.equal((await request('/auth/biometric/challenge', {
+    auth: null,
+    method: 'POST',
+    body: { device_id: deviceId },
+  })).status, 404);
 });

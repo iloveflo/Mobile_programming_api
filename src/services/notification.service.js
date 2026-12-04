@@ -19,6 +19,106 @@ export async function getUserNotificationPref(userId, db) {
 }
 
 /**
+ * Đồng bộ toàn bộ thông báo nhắc nợ (PAYMENT_REMINDER) theo cấu hình hiện tại của user:
+ * - Hủy (CANCELLED) các nhắc nợ PENDING thuộc kênh đã tắt hoặc thuộc kỳ đã thanh toán/khoản vay đã đóng.
+ * - Cập nhật lại scheduled_at = due_date - reminder_days cho nhắc nợ PENDING hiện có.
+ * - Tạo mới nhắc nợ PENDING cho các kỳ chưa trả chưa có thông báo (không tạo trùng nếu đã SENT/DISMISSED).
+ */
+export async function syncUserReminders(userId, db) {
+  const p = await getUserNotificationPref(userId, db);
+  const cancelled = await rows(
+    `UPDATE notifications n
+     SET status='CANCELLED'
+     WHERE n.user_id=$1
+       AND n.notification_type='PAYMENT_REMINDER'
+       AND n.status='PENDING'
+       AND (
+         (n.channel='PUSH' AND NOT $2)
+         OR (n.channel='EMAIL' AND NOT $3)
+         OR NOT EXISTS (
+           SELECT 1 FROM payment_schedules s
+           JOIN loans l USING(loan_id)
+           WHERE s.schedule_id=n.schedule_id
+             AND s.status='PENDING'
+             AND s.due_date >= CURRENT_DATE
+             AND l.status IN ('ACTIVE','OVERDUE')
+         )
+       )
+     RETURNING notification_id`,
+    [userId, p.push_enabled, p.email_enabled],
+    db,
+  );
+
+  // Chỉ tạo PAYMENT_REMINDER cho các kỳ sắp đến hạn (due_date >= CURRENT_DATE);
+  // các kỳ đã quá hạn do generateOverdueAlerts (OVERDUE_ALERT) phụ trách riêng.
+  const schedules = await rows(
+    `SELECT s.*, l.loan_name, l.lender_name
+     FROM payment_schedules s
+     JOIN loans l USING(loan_id)
+     WHERE l.user_id=$1
+       AND s.status='PENDING'
+       AND s.due_date >= CURRENT_DATE
+       AND l.status IN ('ACTIVE','OVERDUE')`,
+    [userId],
+    db,
+  );
+
+  let created = 0;
+  let updated = 0;
+  for (const s of schedules) {
+    const dueStr = new Date(s.due_date).toISOString().slice(0, 10).split('-').reverse().join('/');
+    const lenderPart = s.lender_name ? ` (${s.lender_name})` : '';
+    const title = `Nhắc thanh toán kỳ ${s.installment_number} - ${s.loan_name}`;
+    const message =
+      `Khoản vay "${s.loan_name}"${lenderPart} có kỳ ${s.installment_number} đến hạn ngày ${dueStr}: ` +
+      `Tổng ${formatVnd(s.total_amount)} (Gốc ${formatVnd(s.principal_amount)} + Lãi ${formatVnd(s.interest_amount)}). ` +
+      `Vui lòng thanh toán đúng hạn để bảo vệ điểm tín dụng.`;
+
+    for (const channel of ['PUSH', 'EMAIL']) {
+      if (!(channel === 'PUSH' ? p.push_enabled : p.email_enabled)) continue;
+      const existing = await one(
+        `SELECT notification_id, status
+         FROM notifications
+         WHERE schedule_id=$1
+           AND channel=$2
+           AND notification_type='PAYMENT_REMINDER'
+           AND status IN ('SENT','PENDING','DISMISSED')
+         ORDER BY notification_id DESC
+         LIMIT 1`,
+        [s.schedule_id, channel],
+        db,
+      );
+      if (existing?.status === 'SENT' || existing?.status === 'DISMISSED') continue;
+      const scheduled = new Date(s.due_date);
+      scheduled.setUTCDate(scheduled.getUTCDate() - Number(p.reminder_days || 0));
+      if (existing) {
+        await db.query(
+          'UPDATE notifications SET scheduled_at=$1, title=$2, message=$3 WHERE notification_id=$4',
+          [scheduled, title, message, existing.notification_id],
+        );
+        updated++;
+        continue;
+      }
+      await insert(
+        'notifications',
+        {
+          user_id: userId,
+          schedule_id: s.schedule_id,
+          notification_type: 'PAYMENT_REMINDER',
+          channel,
+          title,
+          message,
+          scheduled_at: scheduled,
+        },
+        db,
+      );
+      created++;
+    }
+  }
+  return { cancelled_count: cancelled.length, created_count: created, updated_count: updated };
+}
+
+/**
  * Gửi email thông báo qua SMTP (dùng chung cấu hình SMTP với OTP).
  */
 export async function sendEmailNotification({ to, subject, text, html, mailer }) {

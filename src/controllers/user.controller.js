@@ -7,14 +7,14 @@ import { financialPdf, generateFinancialPdfBuffer } from '../services/pdf.servic
 export const getProfile = endpoint(async req => safeUser(found(await one('SELECT * FROM users WHERE user_id=$1', [req.user.user_id]))));
 export const updateProfile = endpoint(async req => {
   const b = pick(req.body, ['full_name','monthly_income','date_of_birth','address','occupation','workplace','contract_type']);
-  const current = found(await one('SELECT is_ekyc_verified FROM users WHERE user_id=$1', [req.user.user_id]));
-  if (current.is_ekyc_verified && ['full_name','date_of_birth','address'].some(k => b[k] !== undefined)) {
-    fail(403, 'Thông tin trên CCCD đã xác thực eKYC không thể chỉnh sửa thủ công.');
-  }
   if (b.monthly_income !== undefined) number(b.monthly_income, 'monthly_income');
   if (b.date_of_birth !== undefined) b.date_of_birth = date(b.date_of_birth, 'date_of_birth');
   for (const key of ['full_name','address','occupation','workplace','contract_type']) if (b[key] !== undefined) text(b[key], key, key === 'address' ? 255 : key === 'workplace' ? 150 : 100);
   const updatedUser = await withTransaction(async db => {
+    const current = found(await one('SELECT is_ekyc_verified FROM users WHERE user_id=$1 FOR UPDATE', [req.user.user_id], db));
+    if (current.is_ekyc_verified && ['full_name','date_of_birth','address'].some(k => b[k] !== undefined)) {
+      fail(403, 'Thông tin trên CCCD đã xác thực eKYC không thể chỉnh sửa thủ công.');
+    }
     const user = await update('users', b, 'user_id=$1', [req.user.user_id], db);
     if (b.monthly_income !== undefined) {
       await calculateProfile(req.user.user_id, db);
@@ -25,7 +25,16 @@ export const updateProfile = endpoint(async req => {
 });
 export const updateSecuritySettings = endpoint(async req => {
   const b = pick(req.body, ['is_biometric_enabled','auto_lock_enabled']); booleans(b, Object.keys(b));
-  return safeUser(await update('users', b, 'user_id=$1', [req.user.user_id]));
+  return await withTransaction(async db => {
+    const updated = await update('users', b, 'user_id=$1', [req.user.user_id], db);
+    if (b.is_biometric_enabled === false) {
+      await db.query(
+        'UPDATE user_biometrics SET revoked_at=NOW(), challenge=NULL, challenge_expires_at=NULL, updated_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL',
+        [req.user.user_id],
+      );
+    }
+    return safeUser(updated);
+  });
 });
 export const verifyEkyc = endpoint(async req => {
   const b = req.body;
@@ -80,7 +89,10 @@ export const verifyEkyc = endpoint(async req => {
   if (extracted.date_of_birth) fields.date_of_birth = extracted.date_of_birth;
   if (extracted.address) fields.address = extracted.address;
 
-  return safeUser(await update('users', fields, 'user_id=$1', [req.user.user_id]));
+  return safeUser(await withTransaction(async db => {
+    await one('SELECT user_id FROM users WHERE user_id=$1 FOR UPDATE', [req.user.user_id], db);
+    return update('users', fields, 'user_id=$1', [req.user.user_id], db);
+  }));
 });
 export const exportFinancialPdf = async (req, res, next) => {
   try {

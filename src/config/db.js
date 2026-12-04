@@ -64,7 +64,7 @@ export async function withTransaction(callback) {
     await client.query('COMMIT');
     return result;
   } catch (err) {
-    await client.query('ROLLBACK');
+    try { await client.query('ROLLBACK'); } catch {}
     throw err;
   } finally {
     client.release();
@@ -107,6 +107,6 @@ export async function setupRealtimeListener(io) {
     }
   }
   await connect();
-  return async () => { stopped = true; clearTimeout(timer); if (client) { await client.query('UNLISTEN *'); client.release(); client = null; } };
+  return async () => { stopped = true; clearTimeout(timer); if (client) { const c = client; client = null; try { await c.query('UNLISTEN *'); } finally { c.release(); } } };
 }
 export default pool;

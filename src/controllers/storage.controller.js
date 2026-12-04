@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { HeadObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { generateR2UploadUrl, generateR2ViewUrl, deleteR2Object, r2Client, requireR2 } from '../config/r2.js';
-import { rows, one, found, insert, text, choice, number, fail } from '../utils/api.js';
+import { rows, one, found, insert, text, choice, number, id, fail } from '../utils/api.js';
 import { ownedLoan } from '../services/loan.service.js';
 import { withTransaction } from '../config/db.js';
 const publicFolders = ['avatars','collaterals'];
@@ -93,10 +93,11 @@ export const confirmUpload = wrap(async req => {
       fail(400, 'Nội dung tệp không khớp với định dạng đã khai báo.');
     }
   }
-  const saved = file.is_public ? `${process.env.R2_PUBLIC_DOMAIN.replace(/\/$/, '')}/${key}` : key;
+  const publicDomain = (process.env.R2_PUBLIC_DOMAIN || '').replace(/\/$/, '');
+  const saved = file.is_public ? (publicDomain ? `${publicDomain}/${key}` : key) : key;
   const oldObjectsToDelete = [];
   await withTransaction(async db => {
-    const locked = await one('SELECT * FROM storage_uploads WHERE file_key=$1 AND user_id=$2 FOR UPDATE', [key, req.user.user_id], db);
+    const locked = found(await one('SELECT * FROM storage_uploads WHERE file_key=$1 AND user_id=$2 FOR UPDATE', [key, req.user.user_id], db));
     if (locked.confirmed_at) return;
     if (file.folder === 'avatars') {
       const oldAvatars = await rows("SELECT file_key FROM storage_uploads WHERE user_id=$1 AND folder='avatars' AND file_key <> $2", [req.user.user_id, key], db);
@@ -111,15 +112,15 @@ export const confirmUpload = wrap(async req => {
       await insert('loan_documents', { loan_id: meta.loan_id, document_type: choice(meta.document_type || 'CONTRACT', 'document_type', ['CONTRACT','APPENDIX','OTHER']), file_url: key, ocr_status: 'PENDING' }, db);
     }
     if (['collaterals','legal-documents'].includes(file.folder) && meta.asset_id !== undefined && meta.asset_id !== null) {
-      const asset = found(await one('SELECT * FROM assets WHERE asset_id=$1 AND user_id=$2 FOR UPDATE', [meta.asset_id, req.user.user_id], db));
+      const asset = found(await one('SELECT * FROM assets WHERE asset_id=$1 AND user_id=$2 FOR UPDATE', [id(meta.asset_id), req.user.user_id], db));
       const column = file.folder === 'collaterals' ? 'image_url' : 'legal_document_url';
       const oldVal = asset[column];
       if (file.folder === 'legal-documents' && oldVal && oldVal !== saved) {
         fail(409, 'Mỗi tài sản chỉ được lưu tối đa 1 giấy tờ pháp lý. Vui lòng xóa giấy tờ cũ trước khi tải bản mới.');
       }
       if (oldVal && oldVal !== saved) {
-        const publicPrefix = `${process.env.R2_PUBLIC_DOMAIN.replace(/\/$/, '')}/`;
-        const oldKey = oldVal.startsWith(publicPrefix) ? oldVal.slice(publicPrefix.length) : oldVal;
+        const publicPrefix = publicDomain ? `${publicDomain}/` : '';
+        const oldKey = publicPrefix && oldVal.startsWith(publicPrefix) ? oldVal.slice(publicPrefix.length) : oldVal;
         if (oldKey && !/^https?:/i.test(oldKey)) {
           oldObjectsToDelete.push({ fileKey: oldKey, isPublic: file.is_public });
           await db.query('DELETE FROM storage_uploads WHERE file_key=$1 AND user_id=$2', [oldKey, req.user.user_id]);
@@ -148,7 +149,8 @@ export const getViewUrl = wrap(async req => {
   }
   if (/^https?:/i.test(key) || key.includes('..')) fail(400, 'Cần file_key riêng tư, không phải URL.');
   requireR2();
-  return { view_url: file.is_public ? `${process.env.R2_PUBLIC_DOMAIN.replace(/\/$/, '')}/${key}` : await generateR2ViewUrl({ fileKey: key, expiresIn: expiry }) };
+  const publicDomain = (process.env.R2_PUBLIC_DOMAIN || '').replace(/\/$/, '');
+  return { view_url: file.is_public ? (publicDomain ? `${publicDomain}/${key}` : key) : await generateR2ViewUrl({ fileKey: key, expiresIn: expiry }) };
 });
 
 export const deleteFile = wrap(async req => {
@@ -165,8 +167,29 @@ export const deleteFile = wrap(async req => {
   }
 
   await withTransaction(async db => {
-    await db.query('DELETE FROM loan_documents WHERE file_url=$1 AND loan_id IN (SELECT loan_id FROM loans WHERE user_id=$2)', [key, req.user.user_id]);
     const fullPublicUrl = publicPrefix ? `${publicPrefix}${key}` : key;
+    const verifiedUser = await one(
+      'SELECT user_id FROM users WHERE user_id=$1 AND is_ekyc_verified=TRUE AND (front_card_url=$2 OR back_card_url=$2)',
+      [req.user.user_id, key],
+      db,
+    );
+    if (verifiedUser) {
+      fail(409, 'Không thể xóa ảnh CCCD đã dùng để xác thực eKYC.');
+    }
+    const blockingAssetLoan = await one(
+      `SELECT l.loan_name
+       FROM assets a
+       JOIN loans l ON l.user_id=a.user_id AND l.status NOT IN ('CLOSED','SETTLED')
+         AND (l.loan_id=a.loan_id OR EXISTS (SELECT 1 FROM loan_collaterals lc WHERE lc.loan_id=l.loan_id AND lc.asset_id=a.asset_id))
+       WHERE a.user_id=$1 AND (a.image_url=$2 OR a.image_url=$3 OR a.legal_document_url=$2 OR a.legal_document_url=$3)
+       LIMIT 1`,
+      [req.user.user_id, key, fullPublicUrl],
+      db,
+    );
+    if (blockingAssetLoan) {
+      fail(409, `Tài liệu thuộc tài sản đang thế chấp cho khoản vay "${blockingAssetLoan.loan_name}", không thể xóa.`);
+    }
+    await db.query('DELETE FROM loan_documents WHERE file_url=$1 AND loan_id IN (SELECT loan_id FROM loans WHERE user_id=$2)', [key, req.user.user_id]);
     await db.query('UPDATE users SET avatar_url=NULL WHERE user_id=$1 AND (avatar_url=$2 OR avatar_url=$3)', [req.user.user_id, key, fullPublicUrl]);
     await db.query('UPDATE users SET front_card_url=NULL WHERE user_id=$1 AND front_card_url=$2', [req.user.user_id, key]);
     await db.query('UPDATE users SET back_card_url=NULL WHERE user_id=$1 AND back_card_url=$2', [req.user.user_id, key]);

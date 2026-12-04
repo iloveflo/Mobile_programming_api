@@ -31,19 +31,47 @@ app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false, limit: '1mb' }));
 app.use((req,res,next) => { req.body ??= {}; next(); });
 const limitMessage = { success: false, message: 'Quá nhiều yêu cầu. Vui lòng thử lại sau.' };
-app.use(rateLimit({ windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 900000), limit: Number(process.env.RATE_LIMIT_MAX || 300), standardHeaders: 'draft-7', legacyHeaders: false, message: limitMessage }));
+const getClientIp = req => {
+  if (process.env.TRUST_CLOUDFLARE === 'true') {
+    const cfIp = req.headers['cf-connecting-ip'];
+    if (typeof cfIp === 'string' && cfIp.trim()) {
+      return cfIp.split(',')[0].trim();
+    }
+  }
+  return req.ip;
+};
+const createLimitHandler = name => (req, res, _next, options) => {
+  const info = req.rateLimit || {};
+  console.warn(`[RATE LIMIT:${name}] ${req.method} ${req.originalUrl} ip=${getClientIp(req)} used=${info.used ?? '?'}/${info.limit ?? options.limit}`);
+  res.status(options.statusCode).json(options.message);
+};
+const defaultGlobalLimit = 600;
+app.use(rateLimit({ windowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 900000), limit: Number(process.env.RATE_LIMIT_MAX || defaultGlobalLimit), keyGenerator: getClientIp, handler: createLimitHandler('global'), standardHeaders: 'draft-7', legacyHeaders: false, message: limitMessage }));
 const authLimit = rateLimit({
   windowMs: Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS || 300000),
   limit: Number(process.env.AUTH_RATE_LIMIT_MAX || 10),
+  keyGenerator: getClientIp,
+  handler: createLimitHandler('auth'),
   skipSuccessfulRequests: true,
   skip: req => req.method === 'GET' || req.path === '/logout',
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   message: limitMessage,
 });
-const sensitiveActionLimit = rateLimit({ windowMs: Number(process.env.SENSITIVE_RATE_LIMIT_WINDOW_MS || 900000), limit: Number(process.env.SENSITIVE_RATE_LIMIT_MAX || 40), standardHeaders: 'draft-7', legacyHeaders: false, message: limitMessage });
+const sensitiveActionLimit = rateLimit({ windowMs: Number(process.env.SENSITIVE_RATE_LIMIT_WINDOW_MS || 900000), limit: Number(process.env.SENSITIVE_RATE_LIMIT_MAX || 40), keyGenerator: getClientIp, handler: createLimitHandler('sensitive'), standardHeaders: 'draft-7', legacyHeaders: false, message: limitMessage });
+const otpAbuseLimit = rateLimit({
+  windowMs: Number(process.env.AUTH_RATE_LIMIT_WINDOW_MS || 300000),
+  limit: Number(process.env.AUTH_RATE_LIMIT_MAX || 10),
+  keyGenerator: getClientIp,
+  handler: createLimitHandler('otp'),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: limitMessage,
+});
 const routes = { auth: authRoutes, user: userRoutes, loans: loanRoutes, collaterals: collateralRoutes, 'credit-profile': creditRoutes, 'credit-reports': reportRoutes, 'debt-strategies': debtRoutes, 'payment-schedules': scheduleRoutes, notifications: notificationRoutes, simulations: simulationRoutes, storage: storageRoutes };
 for (const prefix of new Set([process.env.API_PREFIX || '/api/v1', '/api', ''])) {
+  app.use(`${prefix}/auth/resend-otp`, otpAbuseLimit);
+  app.use(`${prefix}/auth/reset-password`, otpAbuseLimit);
   app.use(`${prefix}/auth`, authLimit);
   app.use(`${prefix}/storage/presigned-url`, sensitiveActionLimit);
   app.use(`${prefix}/user/ekyc-verify`, sensitiveActionLimit);

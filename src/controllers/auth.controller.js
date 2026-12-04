@@ -24,3 +24,10 @@ export const revokeSession = endpoint(async req => {
 export const logout = endpoint(async req => { await one('UPDATE refresh_tokens SET revoked_at=NOW() WHERE token_id=$1 AND user_id=$2 RETURNING token_id', [req.user.session_id, req.user.user_id]); return { logged_out: true }; });
 export const changePassword = endpoint(req => AuthService.changePassword(req.user.user_id, req.body));
 export const resetPassword = endpoint(req => AuthService.resetPassword(req.body, req.headers.authorization?.replace(/^Bearer /i, '')));
+export const registerBiometric = endpoint(req => AuthService.registerBiometric(req.user.user_id, req.body));
+export const biometricChallenge = endpoint(req => AuthService.issueBiometricChallenge(req.body));
+export const verifyBiometric = endpoint(req => AuthService.verifyBiometricLogin({
+  ...req.body,
+  clientInfo: { device_name: req.headers['x-device-name'], platform: req.headers['x-platform'], ip_address: req.ip },
+}));
+export const revokeBiometric = endpoint(req => AuthService.revokeBiometric(req.user.user_id, { device_id: req.body?.device_id || req.query?.device_id }));

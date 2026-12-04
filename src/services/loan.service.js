@@ -7,7 +7,8 @@ import {
 } from '../config/constants.js';
 import { rows, one, found, insert, update, text, number, choice, date, id, fail } from '../utils/api.js';
 import { loanDto } from '../utils/dto.js';
-import { notifyBalanceFluctuation, triggerImmediateDispatch } from './notification.service.js';
+import { notifyBalanceFluctuation } from './notification.service.js';
+import { checkDuplicateLoanAndContract, normalizeContractNumber } from './contract_ocr.service.js';
 export async function ownedLoan(userId, loanId, db) {
   return found(await one('SELECT * FROM loans WHERE loan_id=$1 AND user_id=$2', [id(loanId), userId], db));
 }
@@ -21,6 +22,26 @@ export async function loanDetail(userId, loanId) {
      ORDER BY COALESCE(lc.priority_order, 1) ASC, a.created_at DESC`,
     [loan.loan_id, userId],
   );
+  if (loan.collaterals.length > 0) {
+    const byAsset = await computeUserAssetSecuredBreakdown(userId);
+    const sharedLoanIds = new Set();
+    let totalSecuredOnCollaterals = 0;
+    loan.collaterals = loan.collaterals.map(c => {
+      const info = byAsset.get(c.asset_id) || { loanIds: [], debt: 0 };
+      for (const lid of info.loanIds) sharedLoanIds.add(lid);
+      totalSecuredOnCollaterals += info.debt;
+      return {
+        ...c,
+        linked_loan_ids: info.loanIds,
+        total_secured_debt: info.debt,
+      };
+    });
+    loan.shared_secured_debt = Math.round(totalSecuredOnCollaterals * 100) / 100;
+    loan.shared_loan_count = sharedLoanIds.size;
+  } else {
+    loan.shared_secured_debt = null;
+    loan.shared_loan_count = 0;
+  }
   const nextSchedule = await one(
     "SELECT due_date, total_amount, installment_number FROM payment_schedules WHERE loan_id=$1 AND status <> 'PAID' ORDER BY due_date ASC, installment_number ASC LIMIT 1",
     [loan.loan_id],
@@ -40,6 +61,150 @@ export async function loanDetail(userId, loanId) {
   return loanDto(loan);
 }
 
+export async function computeUserAssetSecuredBreakdown(userId, db = null, { excludeLoanId = null } = {}) {
+  const queryRows = (sql, params) => (db ? db.query(sql, params).then(r => r.rows) : rows(sql, params));
+  const linkRows = await queryRows(
+    `SELECT lk.asset_id, l.loan_id, l.outstanding_amount, l.principal_amount,
+            lc.secured_amount
+     FROM (
+       SELECT loan_id, asset_id FROM loan_collaterals
+       UNION
+       SELECT loan_id, asset_id FROM assets WHERE loan_id IS NOT NULL
+     ) lk
+     JOIN loans l ON l.loan_id = lk.loan_id
+     LEFT JOIN loan_collaterals lc ON lc.loan_id = lk.loan_id AND lc.asset_id = lk.asset_id
+     WHERE l.user_id = $1
+       AND l.status IN ('ACTIVE', 'OVERDUE', 'PENDING')
+       AND ($2::bigint IS NULL OR l.loan_id <> $2)`,
+    [userId, excludeLoanId === null ? null : id(excludeLoanId)],
+  );
+
+  const byLoan = new Map();
+  for (const r of linkRows) {
+    const key = String(r.loan_id);
+    if (!byLoan.has(key)) byLoan.set(key, []);
+    byLoan.get(key).push(r);
+  }
+
+  const byAsset = new Map();
+  for (const [, loanLinks] of byLoan) {
+    const first = loanLinks[0];
+    const currentDebt = Number(first.outstanding_amount ?? first.principal_amount ?? 0);
+    const sumLc = loanLinks.reduce((s, x) => s + Number(x.secured_amount || 0), 0);
+
+    for (const row of loanLinks) {
+      let share;
+      if (loanLinks.length === 1) {
+        share = currentDebt;
+      } else if (sumLc > 0) {
+        share = currentDebt * (Number(row.secured_amount || 0) / sumLc);
+      } else {
+        share = currentDebt / loanLinks.length;
+      }
+      const entry = byAsset.get(row.asset_id) || { loanIds: [], debt: 0 };
+      entry.loanIds.push(String(row.loan_id));
+      entry.debt += share;
+      byAsset.set(row.asset_id, entry);
+    }
+  }
+
+  for (const [, entry] of byAsset) {
+    entry.debt = Math.round(entry.debt * 100) / 100;
+  }
+  return byAsset;
+}
+
+/**
+ * Gắn nhiều tài sản bảo đảm vào 1 khoản vay và phân bổ nghĩa vụ `secured_amount`
+ * theo tỷ trọng sức chứa LTV khả dụng của từng tài sản (Pro-rata).
+ */
+export async function linkCollateralsToLoan(userId, loanId, assetIds, db) {
+  const uniqueAssetIds = [];
+  const seen = new Set();
+  for (const rawId of assetIds) {
+    const norm = String(id(rawId));
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      uniqueAssetIds.push(norm);
+    }
+  }
+  uniqueAssetIds.sort((a, b) => Number(a) - Number(b));
+  if (uniqueAssetIds.length === 0) return [];
+  if (uniqueAssetIds.length === 1) {
+    return [await linkCollateralToLoan(userId, loanId, uniqueAssetIds[0], db, { enforceSingleAssetLtv: true })];
+  }
+
+  const loan = found(await one('SELECT * FROM loans WHERE loan_id=$1 AND user_id=$2 FOR UPDATE', [id(loanId), userId], db));
+  if (['CLOSED', 'SETTLED'].includes(String(loan.status).toUpperCase())) {
+    fail(409, 'Không thể gắn tài sản thế chấp cho khoản vay đã đóng hoặc tất toán.');
+  }
+  const hasPaidSchedule = await one(
+    "SELECT schedule_id FROM payment_schedules WHERE loan_id=$1 AND status='PAID' LIMIT 1",
+    [loan.loan_id],
+    db,
+  );
+  if (hasPaidSchedule) {
+    fail(409, 'Không thể thêm hoặc thay đổi tài sản thế chấp của khoản vay đã phát sinh thanh toán.');
+  }
+  const currentLoanDebt = Number(loan.outstanding_amount ?? loan.principal_amount ?? 0);
+
+  // Lock all target assets in deterministic order before computing shared secured debt (prevents TOCTOU & AB-BA deadlocks)
+  const lockedAssets = [];
+  for (const aid of uniqueAssetIds) {
+    lockedAssets.push(
+      found(await one('SELECT * FROM assets WHERE asset_id=$1 AND user_id=$2 FOR UPDATE', [aid, userId], db)),
+    );
+  }
+  const securedMap = await computeUserAssetSecuredBreakdown(userId, db, { excludeLoanId: loan.loan_id });
+
+  const assets = [];
+  let totalAvail = 0;
+  for (const asset of lockedAssets) {
+    const maxLtv = MAX_LTV_BY_ASSET_TYPE[asset.asset_type] ?? MAX_LTV_BY_ASSET_TYPE.OTHER;
+    const maxCapacity = Number(asset.asset_value) * maxLtv;
+    const otherDebt = securedMap.get(asset.asset_id)?.debt ?? 0;
+    const avail = Math.max(0, Math.round((maxCapacity - otherDebt) * 100) / 100);
+    if (avail < 1) {
+      fail(400, `Tài sản "${asset.asset_name}" đã hết hạn mức bảo đảm khả dụng.`);
+    }
+    totalAvail += avail;
+    assets.push({ asset, avail });
+  }
+
+  if (currentLoanDebt > totalAvail + 0.01) {
+    fail(
+      400,
+      `Tổng dư nợ khoản vay (${Math.round(currentLoanDebt).toLocaleString('vi-VN')} đ) vượt quá tổng hạn mức bảo đảm khả dụng của các tài sản đã chọn (${Math.round(totalAvail).toLocaleString('vi-VN')} đ).`,
+    );
+  }
+
+  let allocatedSum = 0;
+  for (let i = 0; i < assets.length; i++) {
+    const { asset, avail } = assets[i];
+    const isLast = i === assets.length - 1;
+    const allocated = isLast
+      ? Math.max(0, Math.round((currentLoanDebt - allocatedSum) * 100) / 100)
+      : Math.round((currentLoanDebt * (avail / totalAvail)) * 100) / 100;
+    allocatedSum += allocated;
+
+    const nextPriorityRow = await one(
+      'SELECT COALESCE(MAX(priority_order), 0)::int + 1 AS next_priority FROM loan_collaterals WHERE asset_id=$1',
+      [asset.asset_id],
+      db,
+    );
+    await db.query(
+      `INSERT INTO loan_collaterals (loan_id, asset_id, secured_amount, priority_order)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (loan_id, asset_id) DO UPDATE SET secured_amount=EXCLUDED.secured_amount`,
+      [loan.loan_id, asset.asset_id, allocated, nextPriorityRow.next_priority],
+    );
+    if (asset.loan_id === null) {
+      await db.query('UPDATE assets SET loan_id=$1 WHERE asset_id=$2', [loan.loan_id, asset.asset_id]);
+    }
+  }
+  return assets.map(x => x.asset);
+}
+
 /**
  * Gắn tài sản bảo đảm vào khoản vay theo Điều 296 BLDS 2015 & NĐ 21/2021/NĐ-CP:
  * - Một tài sản có thể bảo đảm cho nhiều khoản vay (kèm thứ tự ưu tiên thanh toán).
@@ -48,23 +213,23 @@ export async function loanDetail(userId, loanId) {
  */
 export async function linkCollateralToLoan(userId, loanId, assetId, db, { enforceSingleAssetLtv = false } = {}) {
   const loan = found(await one('SELECT * FROM loans WHERE loan_id=$1 AND user_id=$2 FOR UPDATE', [id(loanId), userId], db));
-  const asset = found(await one('SELECT * FROM assets WHERE asset_id=$1 AND user_id=$2 FOR UPDATE', [id(assetId), userId], db));
-
-  const existingLinks = await rows(
-    `SELECT DISTINCT l.loan_id, l.outstanding_amount, l.principal_amount, l.status
-     FROM loans l
-     WHERE l.user_id=$1
-       AND l.loan_id <> $2
-       AND l.status IN ('ACTIVE', 'OVERDUE', 'PENDING')
-       AND (
-         EXISTS (SELECT 1 FROM loan_collaterals lc WHERE lc.loan_id=l.loan_id AND lc.asset_id=$3)
-         OR EXISTS (SELECT 1 FROM assets a WHERE a.asset_id=$3 AND a.loan_id=l.loan_id)
-       )`,
-    [userId, loan.loan_id, asset.asset_id],
+  if (['CLOSED', 'SETTLED'].includes(String(loan.status).toUpperCase())) {
+    fail(409, 'Không thể gắn tài sản thế chấp cho khoản vay đã đóng hoặc tất toán.');
+  }
+  const hasPaidSchedule = await one(
+    "SELECT schedule_id FROM payment_schedules WHERE loan_id=$1 AND status='PAID' LIMIT 1",
+    [loan.loan_id],
     db,
   );
+  if (hasPaidSchedule) {
+    fail(409, 'Không thể thêm hoặc thay đổi tài sản thế chấp của khoản vay đã phát sinh thanh toán.');
+  }
+  const asset = found(await one('SELECT * FROM assets WHERE asset_id=$1 AND user_id=$2 FOR UPDATE', [id(assetId), userId], db));
 
-  const otherSecuredDebt = existingLinks.reduce((sum, l) => sum + Number(l.outstanding_amount ?? l.principal_amount ?? 0), 0);
+  const securedMap = await computeUserAssetSecuredBreakdown(userId, db, { excludeLoanId: loan.loan_id });
+  const otherInfo = securedMap.get(asset.asset_id);
+  const otherCount = otherInfo ? otherInfo.loanIds.length : 0;
+  const otherSecuredDebt = otherInfo ? otherInfo.debt : 0;
   const currentLoanDebt = ['CLOSED', 'SETTLED'].includes(String(loan.status).toUpperCase())
     ? 0
     : Number(loan.outstanding_amount ?? loan.principal_amount ?? 0);
@@ -72,7 +237,11 @@ export async function linkCollateralToLoan(userId, loanId, assetId, db, { enforc
   const maxLtv = MAX_LTV_BY_ASSET_TYPE[asset.asset_type] ?? MAX_LTV_BY_ASSET_TYPE.OTHER;
   const maxAllowedByLtv = Number(asset.asset_value) * maxLtv;
 
-  if (existingLinks.length > 0 || enforceSingleAssetLtv) {
+  if (otherCount > 0 || enforceSingleAssetLtv) {
+    const remainingAvail = Math.max(0, Math.round((maxAllowedByLtv - otherSecuredDebt) * 100) / 100);
+    if (remainingAvail < 1) {
+      fail(400, `Tài sản "${asset.asset_name}" đã hết hạn mức bảo đảm khả dụng.`);
+    }
     if (totalSecuredOnAsset > Number(asset.asset_value)) {
       fail(400, `Tổng nghĩa vụ được bảo đảm (${Math.round(totalSecuredOnAsset).toLocaleString('vi-VN')} đ) vượt quá giá trị tài sản bảo đảm theo Điều 296 Bộ luật Dân sự 2015.`);
     }
@@ -147,6 +316,9 @@ export async function loanInput(body, existing, db) {
     fail(400, `Lãi suất vay dân sự ngoài tổ chức tín dụng không được vượt quá ${CIVIL_MAX_INTEREST_RATE_PCT}%/năm theo Điều 468 Bộ luật Dân sự 2015.`);
   }
   if (body.status !== undefined) data.status = choice(body.status, 'status', ['ACTIVE', 'PENDING', 'CLOSED', 'OVERDUE', 'SETTLED']);
+  if (body.contract_number !== undefined && body.contract_number !== null && String(body.contract_number).trim() !== '') {
+    data.contract_number = normalizeContractNumber(text(body.contract_number, 'contract_number', 100));
+  }
   if (body.payment_day_of_month !== undefined) data.payment_day_of_month = number(body.payment_day_of_month, 'payment_day_of_month', 1, 31, true);
   if (body.early_payment_fee_rate !== undefined) data.early_payment_fee_rate = number(body.early_payment_fee_rate, 'early_payment_fee_rate', 0, 1);
   const merged = { ...existing, ...data };
@@ -261,10 +433,28 @@ export async function createLoan(userId, body) {
   const contractFileKey = body.contract_file_key === undefined || body.contract_file_key === null || String(body.contract_file_key).trim() === ''
     ? null
     : text(body.contract_file_key, 'contract_file_key', 500);
+  const contractFileHash = body.contract_file_hash === undefined || body.contract_file_hash === null || String(body.contract_file_hash).trim() === ''
+    ? null
+    : text(body.contract_file_hash, 'contract_file_hash', 64);
   if (contractFileKey && (/^https?:/i.test(contractFileKey) || contractFileKey.includes('..'))) {
     fail(400, 'contract_file_key phải là file_key hợp lệ.');
   }
   const loan = await withTransaction(async db => {
+    if (data.contract_number || contractFileKey || contractFileHash) {
+      await checkDuplicateLoanAndContract(
+        {
+          userId,
+          contractNumber: data.contract_number,
+          fileHash: contractFileHash,
+          fileKey: contractFileKey,
+          lenderName: contractFileKey ? data.lender_name : null,
+          loanType: contractFileKey ? data.loan_type : null,
+          principalAmount: contractFileKey ? data.principal_amount : null,
+          startDate: contractFileKey ? data.start_date : null,
+        },
+        db,
+      );
+    }
     const isUnsecuredCredit =
       collateralIds.length === 0 &&
       ['CONSUMER', 'CREDIT_CARD'].includes(data.loan_type) &&
@@ -275,8 +465,11 @@ export async function createLoan(userId, body) {
     const l = await insert('loans', { ...data, user_id: userId }, db);
     const nextOnly = buildSchedule({ ...l, remaining_term_months: remaining }).slice(0, 1);
     for (const schedule of nextOnly) await insert('payment_schedules', schedule, db);
-    for (const assetId of collateralIds) {
-      await linkCollateralToLoan(userId, l.loan_id, assetId, db, { enforceSingleAssetLtv: collateralIds.length === 1 });
+    if (Number(l.outstanding_amount || 0) <= 0 && l.status === 'ACTIVE') {
+      await refreshLoanStatus(l.loan_id, db);
+    }
+    if (collateralIds.length > 0) {
+      await linkCollateralsToLoan(userId, l.loan_id, collateralIds, db);
     }
     if (contractFileKey) {
       await insert(
@@ -285,6 +478,7 @@ export async function createLoan(userId, body) {
           loan_id: l.loan_id,
           document_type: 'CONTRACT',
           file_url: contractFileKey,
+          file_hash: contractFileHash,
           ocr_status: 'COMPLETED',
         },
         db,
@@ -299,7 +493,6 @@ export async function createLoan(userId, body) {
     }
     return l;
   });
-  triggerImmediateDispatch();
   return loanDetail(userId, loan.loan_id);
 }
 export async function editLoan(userId, loanId, body) {
@@ -322,7 +515,9 @@ export async function editLoan(userId, loanId, body) {
     }
     const data = await loanInput(effectiveBody, existing, db);
     const changesSchedule = remainingChanged || ['principal_amount','interest_rate','term_months','start_date','interest_method','payment_day_of_month','end_date'].some(k => data[k] !== undefined && String(data[k]) !== String(existing[k]));
-    const paid = (changesSchedule || body.collateral_id !== undefined)
+    const hasCollateralIds = Array.isArray(body.collateral_ids);
+    const hasCollateralId = body.collateral_id !== undefined;
+    const paid = (changesSchedule || hasCollateralIds || hasCollateralId)
       ? await one("SELECT schedule_id FROM payment_schedules WHERE loan_id=$1 AND status='PAID' LIMIT 1", [existing.loan_id], db)
       : null;
     if (changesSchedule) {
@@ -335,12 +530,12 @@ export async function editLoan(userId, loanId, body) {
       // edits preserve both that count and the actual outstanding principal.
       if (remaining === undefined && !termChanged && !principalChanged && currentRemainingCount > 0) remaining = currentRemainingCount;
     }
-    if (!Object.keys(data).length && body.remaining_term_months !== undefined && body.collateral_id === undefined) return;
+    if (!Object.keys(data).length && body.remaining_term_months !== undefined && !hasCollateralIds && !hasCollateralId) return;
     const loan = Object.keys(data).length
       ? await update('loans', data, 'loan_id=$1 AND user_id=$2', [existing.loan_id, userId], db)
       : existing;
     const isSettling = ['CLOSED', 'SETTLED'].includes(loan.status);
-    if (!isSettling && body.collateral_id !== undefined) {
+    if (!isSettling && (hasCollateralIds || hasCollateralId)) {
       const currentLinks = await rows(
         `SELECT asset_id FROM loan_collaterals WHERE loan_id=$1
          UNION
@@ -349,17 +544,20 @@ export async function editLoan(userId, loanId, body) {
         db,
       );
       const currentIds = new Set(currentLinks.map(r => String(r.asset_id)));
-      const nextCollateralId = body.collateral_id === null ? null : String(id(body.collateral_id));
-      const collateralChanged = nextCollateralId === null ? currentIds.size > 0 : !currentIds.has(nextCollateralId) || currentIds.size !== 1;
+      const nextIds = hasCollateralIds
+        ? [...new Set(body.collateral_ids.filter(x => x !== null && x !== undefined).map(x => String(id(x))))]
+        : (body.collateral_id === null ? [] : [String(id(body.collateral_id))]);
+      const collateralChanged =
+        nextIds.length !== currentIds.size || nextIds.some(nid => !currentIds.has(nid));
       if (collateralChanged) {
         if (paid) fail(409, 'Không thể thay đổi tài sản thế chấp của khoản vay đã phát sinh thanh toán.');
         await db.query('DELETE FROM loan_collaterals WHERE loan_id=$1', [existing.loan_id]);
         await db.query('UPDATE assets SET loan_id=NULL WHERE loan_id=$1', [existing.loan_id]);
-        if (nextCollateralId !== null) {
-          await linkCollateralToLoan(userId, existing.loan_id, nextCollateralId, db, { enforceSingleAssetLtv: true });
+        if (nextIds.length > 0) {
+          await linkCollateralsToLoan(userId, existing.loan_id, nextIds, db);
         }
-      } else if (nextCollateralId !== null && changesSchedule) {
-        await linkCollateralToLoan(userId, existing.loan_id, nextCollateralId, db, { enforceSingleAssetLtv: true });
+      } else if (nextIds.length > 0 && changesSchedule) {
+        await linkCollateralsToLoan(userId, existing.loan_id, nextIds, db);
       }
     }
     if (isSettling) {
@@ -369,6 +567,10 @@ export async function editLoan(userId, loanId, body) {
       );
       await db.query("DELETE FROM payment_schedules WHERE loan_id=$1 AND status<>'PAID'", [loan.loan_id]);
     } else if (changesSchedule) {
+      await db.query(
+        "UPDATE notifications SET status='CANCELLED' WHERE status='PENDING' AND schedule_id IN (SELECT schedule_id FROM payment_schedules WHERE loan_id=$1)",
+        [loan.loan_id],
+      );
       await db.query('DELETE FROM payment_schedules WHERE loan_id=$1', [loan.loan_id]);
       const nextOnly = buildSchedule({ ...loan, remaining_term_months: remaining }).slice(0, 1);
       for (const schedule of nextOnly) await insert('payment_schedules', schedule, db);
@@ -383,7 +585,6 @@ export async function editLoan(userId, loanId, body) {
       db,
     });
   });
-  triggerImmediateDispatch();
   return loanDetail(userId, loanId);
 }
 

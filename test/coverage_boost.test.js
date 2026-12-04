@@ -325,16 +325,22 @@ test('storage.controller stream body, 404/oversize, asset legal-doc 409 & collat
   Object.assign(process.env, r2Env);
   const origSend = r2Client.send.bind(r2Client);
 
+  const aprId = 'APR-COV-BOOST-1';
+  await pool.query(
+    `INSERT INTO collateral_appraisals
+      (appraisal_id, user_id, file_key, image_hash, asset_type, asset_name, appraised_value, provider, status, expires_at)
+     VALUES ($1,$2,'legal-documents/1/init-cov.jpg',$3,'REAL_ESTATE','Căn hộ test coverage',2500000000,'GEMINI_3_5_FLASH_LITE','APPROVED',NOW() + INTERVAL '30 minutes')`,
+    [aprId, 1, 'cov-hash-1'.padEnd(64, '0')],
+  );
   const assetRes = await request('/api/collaterals', {
     method: 'POST',
     body: {
-      asset_name: 'Căn hộ test coverage',
-      asset_type: 'REAL_ESTATE',
-      estimated_value: 2500000000,
+      appraisal_id: aprId,
     },
   });
   assert.equal(assetRes.status, 201);
   const assetId = assetRes.data.asset_id;
+  await pool.query('UPDATE assets SET legal_document_url=NULL WHERE asset_id=$1', [assetId]);
 
   let mode = '404_head';
   r2Client.send = async cmd => {

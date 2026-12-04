@@ -9,6 +9,11 @@ export const loanDto = l => {
   const collaterals = (l.collaterals || []).map(assetDto);
   const totalCollateralValue = collaterals.reduce((sum, c) => sum + Number(c.asset_value || 0), 0);
   const ltvRatio = totalCollateralValue > 0 ? Math.round((Number(l.outstanding_amount || 0) / totalCollateralValue) * 10000) / 100 : null;
+  const sharedLoanCount = Number(l.shared_loan_count || 0);
+  const sharedSecuredDebt = l.shared_secured_debt != null ? Number(l.shared_secured_debt) : null;
+  const effectiveLtvRatio = totalCollateralValue > 0 && sharedLoanCount > 1 && sharedSecuredDebt != null
+    ? Math.round((sharedSecuredDebt / totalCollateralValue) * 10000) / 100
+    : ltvRatio;
   return {
     ...l,
     loan_id: String(l.loan_id),
@@ -24,6 +29,9 @@ export const loanDto = l => {
     next_payment_amount: l.next_payment_amount ?? null,
     collaterals,
     ltv_ratio: ltvRatio,
+    shared_secured_debt: sharedSecuredDebt,
+    shared_loan_count: sharedLoanCount,
+    effective_ltv_ratio: effectiveLtvRatio,
   };
 };
 export const scheduleDto = s => ({ ...s, period_number: s.installment_number,

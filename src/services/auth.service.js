@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { randomInt, randomBytes, createHash } from 'node:crypto';
+import { randomInt, randomBytes, createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import nodemailer from 'nodemailer';
 import { withTransaction } from '../config/db.js';
 import { one, rows, insert, fail, text, number, booleans, safeUser, choice, date } from '../utils/api.js';
@@ -58,6 +58,23 @@ function sessionData(user, session, raw) {
   const access = sign({ type: 'access', user_id: user.user_id, session_id: session.token_id }, process.env.JWT_EXPIRES_IN || '15m');
   return { token: access, accessToken: access, refreshToken: raw, access_token: access, refresh_token: raw, expires_at: new Date(jwt.decode(access).exp * 1000).toISOString(), user_id: user.user_id, user: safeUser(user) };
 }
+function normalizePublicKeyPem(rawKey) {
+  const trimmed = text(rawKey, 'public_key', 4000);
+  const pem = trimmed.includes('-----BEGIN ')
+    ? trimmed
+    : `-----BEGIN PUBLIC KEY-----\n${trimmed.replace(/\s+/g, '').match(/.{1,64}/g)?.join('\n') || ''}\n-----END PUBLIC KEY-----`;
+  try {
+    const keyObj = createPublicKey(pem);
+    if (!['ec', 'rsa'].includes(keyObj.asymmetricKeyType)) {
+      fail(400, 'Loại khóa công khai sinh trắc học không được hỗ trợ.');
+    }
+    return keyObj.export({ type: 'spki', format: 'pem' });
+  } catch (err) {
+    if (err?.status) throw err;
+    fail(400, 'Khóa công khai sinh trắc học không hợp lệ.');
+  }
+}
+
 export const AuthService = {
   async register(data) {
     const email = text(data.email, 'email', 150).toLowerCase();
@@ -87,6 +104,7 @@ export const AuthService = {
         );
         return issueOtp(db, updated, 'REGISTER');
       }
+      if (existing) fail(409, 'Email đã được đăng ký.');
       const user = await insert('users', { full_name: text(data.full_name, 'full_name', 100), email, password_hash, is_active: false,
         phone: data.phone || null, monthly_income: data.monthly_income, date_of_birth: data.date_of_birth || null, id_card_number: data.id_card_number || null, address: data.address, occupation: data.occupation, workplace: data.workplace, contract_type: data.contract_type }, db);
       return issueOtp(db, user, 'REGISTER');
@@ -237,6 +255,7 @@ export const AuthService = {
       if (!user || !(await bcrypt.compare(text(data.current_password, 'current_password', 72), user.password_hash))) fail(400, 'Mật khẩu hiện tại không chính xác.');
       await db.query('UPDATE users SET password_hash=$1 WHERE user_id=$2', [hash, userId]);
       await db.query('UPDATE refresh_tokens SET revoked_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL', [userId]);
+      await db.query('UPDATE user_biometrics SET revoked_at=NOW(), challenge=NULL, challenge_expires_at=NULL, updated_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL', [userId]);
     });
     return { changed: true };
   },
@@ -248,8 +267,115 @@ export const AuthService = {
       if (!otp) fail(401, 'Quyền đặt lại mật khẩu đã được sử dụng.');
       await db.query('UPDATE users SET password_hash=$1, failed_login_attempts=0,is_locked=CASE WHEN is_locked AND lock_until IS NULL THEN TRUE ELSE FALSE END,lock_until=NULL WHERE user_id=$2', [hash, token.user_id]);
       await db.query('UPDATE refresh_tokens SET revoked_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL', [token.user_id]);
+      await db.query('UPDATE user_biometrics SET revoked_at=NOW(), challenge=NULL, challenge_expires_at=NULL, updated_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL', [token.user_id]);
     });
     return { changed: true };
+  },
+  async registerBiometric(userId, { device_id, public_key }) {
+    const deviceId = text(device_id, 'device_id', 120);
+    const publicKeyPem = normalizePublicKeyPem(public_key);
+    return withTransaction(async db => {
+      const user = await one('SELECT * FROM users WHERE user_id=$1 FOR UPDATE', [userId], db);
+      checkUser(user);
+      // 1 thiết bị chỉ gắn với 1 tài khoản tại một thời điểm: thu hồi mọi liên kết cũ trên device_id này
+      await db.query(
+        'UPDATE user_biometrics SET revoked_at=NOW(), challenge=NULL, challenge_expires_at=NULL, updated_at=NOW() WHERE device_id=$1 AND revoked_at IS NULL',
+        [deviceId],
+      );
+      await db.query(
+        'INSERT INTO user_biometrics (user_id, device_id, public_key) VALUES ($1, $2, $3)',
+        [userId, deviceId, publicKeyPem],
+      );
+      await db.query('UPDATE users SET is_biometric_enabled=TRUE WHERE user_id=$1', [userId]);
+      return { registered: true, device_id: deviceId, user_id: String(user.user_id), email: user.email };
+    });
+  },
+  async issueBiometricChallenge({ device_id }) {
+    const deviceId = text(device_id, 'device_id', 120);
+    const row = await one(
+      `SELECT b.biometric_id, u.user_id, u.is_active, u.is_locked, u.lock_until, u.is_biometric_enabled
+       FROM user_biometrics b
+       JOIN users u USING (user_id)
+       WHERE b.device_id=$1 AND b.revoked_at IS NULL
+       ORDER BY b.biometric_id DESC LIMIT 1`,
+      [deviceId],
+    );
+    if (!row || !row.is_biometric_enabled) {
+      fail(404, 'Thiết bị chưa liên kết sinh trắc học hoặc tính năng đã bị tắt.');
+    }
+    checkUser(row);
+    const challenge = randomBytes(32).toString('hex');
+    const expiresAt = new Date(Date.now() + 60 * 1000);
+    await one(
+      'UPDATE user_biometrics SET challenge=$1, challenge_expires_at=$2, updated_at=NOW() WHERE biometric_id=$3 RETURNING biometric_id',
+      [challenge, expiresAt, row.biometric_id],
+    );
+    return { challenge, expires_in_seconds: 60 };
+  },
+  async verifyBiometricLogin({ device_id, challenge, signature, remember_me = true, clientInfo = {} }) {
+    const deviceId = text(device_id, 'device_id', 120);
+    const chal = text(challenge, 'challenge', 128);
+    const sig = text(signature, 'signature', 2000);
+    booleans({ remember_me }, ['remember_me']);
+    const result = await withTransaction(async db => {
+      const binding = await one(
+        'SELECT * FROM user_biometrics WHERE device_id=$1 AND revoked_at IS NULL ORDER BY biometric_id DESC LIMIT 1 FOR UPDATE',
+        [deviceId],
+        db,
+      );
+      if (!binding) return { error: [401, 'Liên kết sinh trắc học không hợp lệ hoặc đã bị thu hồi.'] };
+      const user = await one('SELECT * FROM users WHERE user_id=$1 FOR UPDATE', [binding.user_id], db);
+      checkUser(user);
+      if (!user.is_biometric_enabled) {
+        return { error: [401, 'Tài khoản đã tắt đăng nhập sinh trắc học.'] };
+      }
+      const validChallenge =
+        binding.challenge &&
+        binding.challenge === chal &&
+        binding.challenge_expires_at &&
+        new Date(binding.challenge_expires_at) > new Date();
+      // Tiêu hủy challenge ngay lập tức để chống tấn công replay
+      await db.query(
+        'UPDATE user_biometrics SET challenge=NULL, challenge_expires_at=NULL, updated_at=NOW() WHERE biometric_id=$1',
+        [binding.biometric_id],
+      );
+      if (!validChallenge) {
+        return { error: [401, 'Thử thách sinh trắc học không hợp lệ hoặc đã hết hạn.'] };
+      }
+      let signatureValid = false;
+      try {
+        signatureValid = cryptoVerify(
+          'sha256',
+          Buffer.from(chal, 'utf8'),
+          binding.public_key,
+          Buffer.from(sig, 'base64'),
+        );
+      } catch {
+        signatureValid = false;
+      }
+      if (!signatureValid) {
+        return { error: [401, 'Xác thực chữ ký sinh trắc học thất bại.'] };
+      }
+      await db.query('UPDATE user_biometrics SET last_used_at=NOW(), updated_at=NOW() WHERE biometric_id=$1', [binding.biometric_id]);
+      return tokenPair(db, user, clientInfo, remember_me ? 30 : 1);
+    });
+    if (result.error) fail(...result.error);
+    return result;
+  },
+  async revokeBiometric(userId, { device_id } = {}) {
+    if (device_id) {
+      const deviceId = text(device_id, 'device_id', 120);
+      await one(
+        'UPDATE user_biometrics SET revoked_at=NOW(), challenge=NULL, challenge_expires_at=NULL, updated_at=NOW() WHERE user_id=$1 AND device_id=$2 AND revoked_at IS NULL RETURNING biometric_id',
+        [userId, deviceId],
+      );
+    } else {
+      await one(
+        'UPDATE user_biometrics SET revoked_at=NOW(), challenge=NULL, challenge_expires_at=NULL, updated_at=NOW() WHERE user_id=$1 AND revoked_at IS NULL RETURNING biometric_id',
+        [userId],
+      );
+    }
+    return { revoked: true };
   }
 };
 export async function authenticate(raw) {

@@ -91,8 +91,9 @@ export async function idempotencyMiddleware(req, res, next) {
 
     res.json = body => {
       if (finalized) return origJson(body);
-      finalized = true;
       const status = res.statusCode || 200;
+      const serializedBody = status >= 500 ? null : JSON.stringify(body ?? null);
+      finalized = true;
       const op = status >= 500
         ? query(
             'DELETE FROM idempotency_keys WHERE user_id=$1 AND method=$2 AND route_path=$3 AND idempotency_key=$4',
@@ -100,7 +101,7 @@ export async function idempotencyMiddleware(req, res, next) {
           )
         : query(
             'UPDATE idempotency_keys SET status_code=$1, response_body=$2::jsonb WHERE user_id=$3 AND method=$4 AND route_path=$5 AND idempotency_key=$6',
-            [status, JSON.stringify(body ?? null), ...keyParams],
+            [status, serializedBody, ...keyParams],
           );
       op.catch(() => {}).finally(() => origJson(body));
       return res;

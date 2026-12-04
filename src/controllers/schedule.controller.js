@@ -2,7 +2,7 @@ import { endpoint, rows, one, found, insert, update, pick, number, booleans, dat
 import { scheduleDto } from '../utils/dto.js';
 import { withTransaction } from '../config/db.js';
 import { addMonths, refreshLoanStatus } from '../services/loan.service.js';
-import { getUserNotificationPref, notifyBalanceFluctuation, triggerImmediateDispatch } from '../services/notification.service.js';
+import { getUserNotificationPref, notifyBalanceFluctuation, syncUserReminders, triggerImmediateDispatch } from '../services/notification.service.js';
 async function ownedSchedule(userId, scheduleId, db, lock = false) {
   return found(await one(`SELECT s.*,l.user_id FROM payment_schedules s JOIN loans l USING(loan_id) WHERE s.schedule_id=$1 AND l.user_id=$2${lock ? ' FOR UPDATE OF s' : ''}`, [id(scheduleId), userId], db));
 }
@@ -175,9 +175,9 @@ export const markAsPaid = endpoint(async req => {
       }, db);
       await refreshLoanStatus(schedule.loan_id, db);
     }
+    await syncUserReminders(req.user.user_id, db);
     return scheduleDto(updatedSchedule);
   });
-  triggerImmediateDispatch(req.app?.get?.('io'));
   return paid;
 });
 export const updateSchedule = endpoint(req => withTransaction(async db => {
@@ -188,6 +188,7 @@ export const updateSchedule = endpoint(req => withTransaction(async db => {
   await update('payment_schedules', { due_date: date(req.body.due_date, 'due_date') }, 'schedule_id=$1', [s.schedule_id], db);
   await refreshLoanStatus(s.loan_id, db);
   await db.query('UPDATE loans SET end_date=(SELECT MAX(due_date) FROM payment_schedules WHERE loan_id=$1) WHERE loan_id=$1', [s.loan_id]);
+  await syncUserReminders(req.user.user_id, db);
   return scheduleDto(await ownedSchedule(req.user.user_id, req.params.scheduleId, db));
 }));
 async function preference(userId, db) {
@@ -195,16 +196,30 @@ async function preference(userId, db) {
   return { ...p, id: p.preference_id };
 }
 export const getNotifPreference = endpoint(req => preference(req.user.user_id));
-export const updateNotifPreference = endpoint(req => withTransaction(async db => {
-  await db.query('SELECT user_id FROM users WHERE user_id=$1 FOR UPDATE', [req.user.user_id]);
-  await preference(req.user.user_id, db);
-  const b = pick(req.body, ['push_enabled','email_enabled','balance_fluctuation_enabled','monthly_statement_enabled','reminder_days']);
-  booleans(b, ['push_enabled','email_enabled','balance_fluctuation_enabled','monthly_statement_enabled']);
-  if (b.reminder_days !== undefined) number(b.reminder_days, 'reminder_days', 0, 30, true);
-  const p = await update('notification_preferences', b, 'user_id=$1', [req.user.user_id], db);
-  return { ...p, id: p.preference_id };
-}));
-export const getNotifications = endpoint(req => rows("SELECT * FROM notifications WHERE user_id=$1 AND status<>'DISMISSED' ORDER BY created_at DESC", [req.user.user_id]));
+export const updateNotifPreference = endpoint(async req => {
+  const updated = await withTransaction(async db => {
+    await db.query('SELECT user_id FROM users WHERE user_id=$1 FOR UPDATE', [req.user.user_id]);
+    await preference(req.user.user_id, db);
+    const b = pick(req.body, ['push_enabled','email_enabled','balance_fluctuation_enabled','monthly_statement_enabled','reminder_days']);
+    booleans(b, ['push_enabled','email_enabled','balance_fluctuation_enabled','monthly_statement_enabled']);
+    if (b.reminder_days !== undefined) number(b.reminder_days, 'reminder_days', 0, 30, true);
+    const p = await update('notification_preferences', b, 'user_id=$1', [req.user.user_id], db);
+    await syncUserReminders(req.user.user_id, db);
+    return { ...p, id: p.preference_id };
+  });
+  triggerImmediateDispatch(req.app?.get?.('io'));
+  return updated;
+});
+export const getNotifications = endpoint(req =>
+  rows(
+    `SELECT * FROM notifications
+     WHERE user_id=$1
+       AND status IN ('SENT','PENDING')
+       AND (status='SENT' OR scheduled_at IS NULL OR scheduled_at <= NOW())
+     ORDER BY created_at DESC`,
+    [req.user.user_id],
+  ),
+);
 export const deleteNotification = endpoint(async req => found(await one("UPDATE notifications SET status='DISMISSED' WHERE notification_id=$1 AND user_id=$2 AND status<>'DISMISSED' RETURNING notification_id", [id(req.params.id), req.user.user_id])));
 export const clearNotifications = endpoint(async req => {
   const deleted = await rows("UPDATE notifications SET status='DISMISSED' WHERE user_id=$1 AND status<>'DISMISSED' RETURNING notification_id", [req.user.user_id]);
@@ -212,19 +227,7 @@ export const clearNotifications = endpoint(async req => {
 });
 export const syncSchedules = endpoint(req => withTransaction(async db => {
   await db.query('SELECT user_id FROM users WHERE user_id=$1 FOR UPDATE', [req.user.user_id]);
-  const p = await preference(req.user.user_id, db);
   const loans = await rows("SELECT loan_id FROM loans WHERE user_id=$1 AND status IN ('ACTIVE','OVERDUE') ORDER BY loan_id FOR UPDATE", [req.user.user_id], db);
   for (const loan of loans) await refreshLoanStatus(loan.loan_id, db);
-  const cancelled = await rows("UPDATE notifications n SET status='CANCELLED' WHERE n.user_id=$1 AND n.notification_type='PAYMENT_REMINDER' AND n.status='PENDING' AND ((n.channel='PUSH' AND NOT $2) OR (n.channel='EMAIL' AND NOT $3) OR NOT EXISTS(SELECT 1 FROM payment_schedules s JOIN loans l USING(loan_id) WHERE s.schedule_id=n.schedule_id AND s.status<>'PAID' AND l.status IN ('ACTIVE','OVERDUE'))) RETURNING notification_id", [req.user.user_id,p.push_enabled,p.email_enabled], db);
-  const schedules = await rows("SELECT s.* FROM payment_schedules s JOIN loans l USING(loan_id) WHERE l.user_id=$1 AND s.status IN ('PENDING','OVERDUE') AND l.status IN ('ACTIVE','OVERDUE')", [req.user.user_id], db);
-  let created = 0;
-  for (const s of schedules) for (const channel of ['PUSH','EMAIL']) {
-    if (!(channel === 'PUSH' ? p.push_enabled : p.email_enabled)) continue;
-    const existing = await one("SELECT notification_id,status FROM notifications WHERE schedule_id=$1 AND channel=$2 AND notification_type='PAYMENT_REMINDER' AND status IN ('SENT','PENDING','DISMISSED') ORDER BY notification_id DESC LIMIT 1", [s.schedule_id, channel], db);
-    if (existing?.status === 'SENT' || existing?.status === 'DISMISSED') continue;
-    const scheduled = new Date(s.due_date); scheduled.setUTCDate(scheduled.getUTCDate() - p.reminder_days);
-    if (existing) { await db.query('UPDATE notifications SET scheduled_at=$1 WHERE notification_id=$2',[scheduled,existing.notification_id]); continue; }
-    await insert('notifications', { user_id: req.user.user_id, schedule_id: s.schedule_id, notification_type: 'PAYMENT_REMINDER', channel, title: 'Nhắc thanh toán khoản vay', message: `Kỳ ${s.installment_number}: ${Math.round(Number(s.total_amount)).toLocaleString('vi-VN')} đ`, scheduled_at: scheduled }, db); created++;
-  }
-  return { cancelled_count: cancelled.length, created_count: created };
+  return await syncUserReminders(req.user.user_id, db);
 }));
