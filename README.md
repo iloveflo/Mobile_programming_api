@@ -4,7 +4,7 @@
 ![Express](https://img.shields.io/static/v1?label=Express&message=4.18&color=000000&style=flat-square&logo=express&logoColor=white)
 ![PostgreSQL](https://img.shields.io/static/v1?label=PostgreSQL&message=16+LISTEN%2FNOTIFY&color=4169E1&style=flat-square&logo=postgresql&logoColor=white)
 ![Socket.IO](https://img.shields.io/static/v1?label=Socket.IO&message=4.7&color=010101&style=flat-square&logo=socketdotio&logoColor=white)
-![Tests](https://img.shields.io/static/v1?label=Tests&message=46+passed+%7C+PGlite&color=16A34A&style=flat-square)
+![Tests](https://img.shields.io/static/v1?label=Tests&message=68+passed+%7C+PGlite&color=16A34A&style=flat-square)
 ![CI/CD](https://img.shields.io/static/v1?label=CI%2FCD&message=GitLab+CI&color=FC6D26&style=flat-square&logo=gitlab&logoColor=white)
 
 > **Service Name:** `fincredit-api` (`v1.0.0`) · **Runtime:** Node.js `>=20.0.0` (ES Modules) · **Database:** PostgreSQL 16
@@ -69,14 +69,16 @@ flowchart TB
 - **Multi-Identifier Login:** Authenticates via `email`, `phone`, or `id_card_number` (`bcryptjs` hash verification).
 - **Brute-Force Lockout:** Tracks `failed_login_attempts`; locks account for `15` minutes (`LOCK_DURATION_MINUTES`) after `5` consecutive failures (`MAX_FAILED_LOGIN`).
 - **Challenge-Bound 6-Digit OTP:** Supports `REGISTER`, `RESET_PASSWORD`, `TRANSACTION`, and `LOGIN_DEVICE` (triggered automatically when `x-device-name` / `x-platform` has no prior session in `refresh_tokens`). Enforces 60-second resend cooldown, max `5` verification attempts, `120s` default expiry, and `bcrypt`-hashed OTP storage (`10m` JWT challenge token).
-- **Refresh Token Rotation & Multi-Device Sessions:** Access tokens (`15m` default) are paired with 48-byte `base64url` refresh tokens stored as SHA-256 hashes in `refresh_tokens` (`30d` when `remember_me = true`, `1d` when `false`, capped at `7d` on refresh rotation). Revoking a session via `DELETE /api/v1/auth/sessions/:sessionId` immediately emits `session_revoked` to room `session_<id>` and disconnects active sockets.
+- **Refresh Token Rotation, Reuse Detection & Multi-Device Sessions:** Access tokens (`15m` default) are paired with 48-byte `base64url` refresh tokens stored as SHA-256 hashes in `refresh_tokens` (`30d` when `remember_me = true`, `1d` when `false`, capped at `7d` on refresh rotation). Reusing a rotated refresh token immediately revokes the active session. Revoking a session via `DELETE /api/v1/auth/sessions/:sessionId` immediately emits `session_revoked` to room `session_<id>` and disconnects active sockets.
+- **ECDSA Hardware-Backed Biometric Login (`user_biometrics`):** Supports `POST /auth/biometric/register`, `POST /auth/biometric/challenge`, `POST /auth/biometric/verify`, and `DELETE /auth/biometric` with `1 device = 1 user` binding, single-use anti-replay challenges, and automatic revocation on disable or password change.
 
 ### 2. Loan Management, Rolling Schedules & Vietnamese Legal Compliance (`loan.service.js`, `loan.controller.js`)
 - **Rolling Installment Generation:** Creating a loan generates only the **first** unpaid installment (`buildSchedule(...).slice(0, 1)`) in `payment_schedules`. Paying an installment via `markAsPaid` atomically records the payment, decrements `loans.outstanding_amount`, and rolls forward the next `PENDING` installment if debt remains.
 - **Vietnam Civil Code Art. 468 Interest Cap:** Non-credit-institution loans (`loan_type = 'OTHER'` without a `lender_name`) are capped at **20%/year** (`CIVIL_MAX_INTEREST_RATE_PCT`); regulated credit-institution/card loans allow up to **100%/year** (`TCTD_MAX_INTEREST_RATE_PCT`).
-- **Vietnam Civil Code Art. 296 Shared Collateral & LTV Caps (`MAX_LTV_BY_ASSET_TYPE`):**
+- **Vietnam Civil Code Art. 296 Shared Collateral, Pro-Rata Allocation & AI Appraisal (`appraisal.service.js`, `contract_ocr.service.js`):**
   - `REAL_ESTATE`: **80%** (`0.80`) · `VEHICLE`: **70%** (`0.70`) · `SAVINGS`: **95%** (`0.95`) · `OTHER`: **70%** (`0.70`)
-  - Supports many-to-many collateral linking via `loan_collaterals` (`priority_order`, `secured_amount`) and prevents total secured debt from exceeding either `asset_value` or `asset_value * max_ltv_ratio`.
+  - Supports many-to-many collateral linking via `loan_collaterals` (`priority_order`, pro-rata `secured_amount`), tracks `remaining_collateral_capacity` (excluding exhausted assets when `available_only=true`), and enforces third-party **Gemini Vision** appraisal (`POST /collaterals/appraise` → `collateral_appraisals`) before registering collaterals (manual valuation input is rejected).
+  - Supports **Gemini Vision** loan contract OCR (`POST /loans/ocr-scan` with `contract_file_key`), auto-matching collaterals and enforcing 3-layer duplicate detection (image hash, contract number, and loan combination).
 - **Unsecured Loan Eligibility (`UNSECURED_LOAN_RULES`):** For unsecured `CONSUMER` / `CREDIT_CARD` loans: `monthly_income >= 3,000,000 VND`, `principal >= 5,000,000 VND`, `max_active_loans < 3`, total unsecured debt ≤ `min(monthly_income × 12, 500,000,000 VND)`, and projected DTI ≤ `60%`.
 - **Lifecycle Guards:** Paid loans only permit administrative metadata edits (`409` on principal/term/collateral edits); `SETTLED`/`CLOSED` loans block edits (`409`) and purge unpaid schedules.
 
@@ -125,11 +127,11 @@ All routes are mounted under `{prefix}` ∈ `{ API_PREFIX ('/api/v1'), '/api', '
 | Group | Method & Path | Auth / Middlewares | Handler |
 |---|---|---|---|
 | **Health** | `GET /`, `GET /health` | Public (`SELECT 1` DB probe) | `app.js` |
-| **Auth (Public)** | `POST /auth/register`, `POST /auth/verify-otp`, `POST /auth/resend-otp`, `POST /auth/login`, `POST /auth/refresh-token`, `POST /auth/reset-password` | `authLimit`, `requireFields` | `auth.controller.js` |
-| **Auth (Protected)** | `GET /auth/session`, `GET /auth/sessions`, `DELETE /auth/sessions/:sessionId`, `POST /auth/logout`, `POST /auth/change-password` | `authenticateToken` | `auth.controller.js` |
+| **Auth (Public)** | `POST /auth/register`, `POST /auth/verify-otp`, `POST /auth/resend-otp`, `POST /auth/login`, `POST /auth/refresh-token`, `POST /auth/reset-password`, `POST /auth/biometric/challenge`, `POST /auth/biometric/verify` | `authLimit`, `requireFields` | `auth.controller.js` |
+| **Auth (Protected)** | `GET /auth/session`, `GET /auth/sessions`, `DELETE /auth/sessions/:sessionId`, `POST /auth/logout`, `POST /auth/change-password`, `POST /auth/biometric/register`, `DELETE /auth/biometric` | `authenticateToken` | `auth.controller.js` |
 | **User & eKYC** | `GET /user/profile`, `PUT /user/profile`, `PUT /user/security-settings`, `GET /user/financial-profile-pdf`, `POST /user/ekyc-verify`, `POST /user/fcm-token`, `DELETE /user/fcm-token` | `authenticateToken`, `idempotency` on mutations | `user.controller.js` |
-| **Loans** | `GET /loans`, `POST /loans`, `POST /loans/ocr-scan`, `GET /loans/:loanId`, `PUT /loans/:loanId`, `DELETE /loans/:loanId`, `GET /loans/:loanId/assets`, `GET /loans/:loanId/documents` | `authenticateToken`, `idempotency` on `POST`/`PUT` | `loan.controller.js` |
-| **Collaterals** | `GET /collaterals`, `POST /collaterals`, `POST /collaterals/:assetId/link`, `DELETE /collaterals/:assetId` | `authenticateToken`, `idempotency` on `POST` | `loan.controller.js` |
+| **Loans** | `GET /loans`, `POST /loans`, `POST /loans/ocr-scan`, `GET /loans/ltv-summary`, `GET /loans/:loanId`, `PUT /loans/:loanId`, `DELETE /loans/:loanId`, `GET /loans/:loanId/assets`, `GET /loans/:loanId/documents` | `authenticateToken`, `idempotency` on `POST`/`PUT` | `loan.controller.js` |
+| **Collaterals** | `GET /collaterals`, `POST /collaterals/appraise`, `POST /collaterals`, `POST /collaterals/:assetId/link`, `DELETE /collaterals/:assetId` | `authenticateToken`, `idempotency` on `POST` | `loan.controller.js` |
 | **Credit Profile** | `GET /credit-profile`, `POST /credit-profile/recalculate` | `authenticateToken`, `idempotency` on `POST` | `credit.controller.js` |
 | **Credit Reports** | `GET /credit-reports`, `POST /credit-reports/generate`, `GET /credit-reports/:id`, `DELETE /credit-reports/:id` | `authenticateToken`, `idempotency` on `POST` | `credit.controller.js` |
 | **Debt Strategies** | `GET /debt-strategies`, `GET /debt-strategies/active`, `POST /debt-strategies/apply`, `PATCH /debt-strategies/:strategyId/cancel` | `authenticateToken`, `idempotency` on `POST`/`PATCH` | `debt.controller.js` |
@@ -153,9 +155,9 @@ All routes are mounted under `{prefix}` ∈ `{ API_PREFIX ('/api/v1'), '/api', '
 
 ## PostgreSQL Schema, Triggers & Migrations
 
-`credit_health_db.sql` (821 lines) provisions **19 tables**, **11 secondary indexes**, **2 PL/pgSQL functions**, **10 triggers**, and idempotent seed data (`setval` sequence sync):
+`credit_health_db.sql` provisions **21 tables**, secondary indexes, **2 PL/pgSQL functions**, **10 triggers**, and idempotent seed data (`setval` sequence sync):
 
-- **Tables (19):** `users`, `loan_types`, `loans`, `assets`, `loan_collaterals`, `loan_documents`, `payment_schedules`, `payments`, `credit_profiles`, `credit_reports`, `notifications`, `debt_strategies`, `simulations`, `refresh_tokens`, `otp_verifications`, `notification_preferences`, `storage_uploads`, `idempotency_keys`, `device_tokens`.
+- **Tables (21):** `users`, `loan_types`, `loans`, `assets`, `loan_collaterals`, `loan_documents`, `payment_schedules`, `payments`, `credit_profiles`, `credit_reports`, `notifications`, `debt_strategies`, `simulations`, `refresh_tokens`, `user_biometrics`, `otp_verifications`, `notification_preferences`, `storage_uploads`, `idempotency_keys`, `device_tokens`, `collateral_appraisals`.
 - **Triggers (10):**
   - `5 × BEFORE UPDATE` (`update_updated_at_column()`): `users`, `loans`, `loan_documents`, `credit_profiles`, `notification_preferences`.
   - `5 × AFTER INSERT OR UPDATE OR DELETE` (`notify_realtime_event()`): `notifications`, `loans`, `payment_schedules`, `payments`, `credit_profiles`.
@@ -192,7 +194,7 @@ my-api-gitlab/
 ├── docker-compose.yml              # PostgreSQL 16 + backend container orchestration
 ├── nginx.conf                      # Reverse proxy template (${PORT}), rate limits, WS guard
 ├── supervisord.conf                # Process manager (Nginx priority 10, Node priority 20)
-├── credit_health_db.sql            # Full 19-table PostgreSQL schema, triggers & seed data
+├── credit_health_db.sql            # Full 21-table PostgreSQL schema, triggers & seed data
 ├── migrations/                     # Incremental SQL migrations (tracked by schema_migrations)
 ├── scripts/
 │   ├── check.js                    # Recursive node --check syntax validator
@@ -204,12 +206,11 @@ my-api-gitlab/
 │   ├── config/                     # constants.js, db.js (Pool + LISTEN/NOTIFY), r2.js (S3/R2)
 │   ├── controllers/                # 8 HTTP controllers
 │   ├── middlewares/                # auth, error, idempotency, validate
-│   ├── models/                     # 16 domain models + index.js barrel
-│   ├── routes/                     # 8 route modules
-│   ├── services/                   # auth, credit, loan, notification, pdf, provider, push
+│   ├── routes/                     # 8 route modules + barrel index.js
+│   ├── services/                   # 9 services (appraisal, auth, contract_ocr, credit, loan, notification, pdf, provider, push)
 │   ├── sockets/                    # socket.server.js (Socket.IO auth & room lifecycle)
 │   └── utils/                      # api.js, dto.js, email-templates.js
-└── test/                           # 3 PGlite integration test suites (46 tests total)
+└── test/                           # 8 PGlite integration test suites (68 tests total)
 ```
 
 ### Dependencies (`package.json`)
@@ -258,15 +259,20 @@ The production `Dockerfile` (`node:20-alpine`) bundles **Nginx**, **Supervisor**
 
 ## Testing & Quality Assurance
 
-All **46 integration tests** run in-memory using `@electric-sql/pglite` loaded directly from `credit_health_db.sql` with serialized query locking and ephemeral HTTP servers (`127.0.0.1:0`):
+All **68 integration & unit tests** run in-memory using `@electric-sql/pglite` loaded directly from `credit_health_db.sql` with serialized query locking and ephemeral HTTP servers (`127.0.0.1:0`):
 
-- `test/api.test.js` (**38 tests**): End-to-end coverage of schedule math, auth/OTP/new-device flows, brute-force locks, loans/collaterals (Civil Code Art. 296 & 468, unsecured rules, rolling schedules, early settlement), credit recalculation & reports, debt strategies, simulations, R2 magic-byte anti-spoofing, PDF export, notifications, and Socket.IO revocation.
-- `test/fcm_push.test.js` (**4 tests**): FCM token registration/reassignment/removal, multicast payload formatting, invalid token pruning, and worker push dispatch.
-- `test/idempotency.test.js` (**4 tests**): Replay with `Idempotency-Replayed: true`, body-mismatch `422` rejection, invalid key `400` rejection, payment idempotency, and per-user key isolation.
+- `test/api.test.js`: End-to-end coverage of schedule math, auth/OTP/new-device flows, ECDSA biometric challenge-response, brute-force locks, loans/collaterals (Civil Code Art. 296 & 468, unsecured rules, rolling schedules, early settlement), credit recalculation & reports, debt strategies, simulations, R2 magic-byte anti-spoofing, PDF export, notifications, and Socket.IO revocation.
+- `test/appraisal.test.js`: Third-party Gemini Vision collateral appraisal (`POST /collaterals/appraise`), eKYC owner/expiration checks, and duplicate prevention.
+- `test/contract_ocr.test.js`: Gemini Vision contract OCR (`POST /loans/ocr-scan`), auto-matching collaterals, and 3-layer duplicate blocking.
+- `test/multi_collateral.test.js`: Multi-collateral pro-rata `secured_amount` allocation, `remaining_collateral_capacity`, and `available_only=true` filtering.
+- `test/notification_sync.test.js`: `PUT /notifications/preference` schedule resynchronization and overdue alert cleanup.
+- `test/coverage_boost.test.js`: Validation middleware, email templates, R2 stream/upload edge cases, `ekyc-verify` rate limiting (`40/15m`), and refresh token reuse detection.
+- `test/fcm_push.test.js`: FCM token registration/reassignment/removal, multicast payload formatting, invalid token pruning, and worker push dispatch.
+- `test/idempotency.test.js`: Replay with `Idempotency-Replayed: true`, body-mismatch `422` rejection, invalid key `400` rejection, payment idempotency, and per-user key isolation.
 
 ```bash
 npm run check   # Syntax check across src/, scripts/, and test/
-npm test        # Run all 46 PGlite integration tests
+npm test        # Run all 68 PGlite integration & unit tests
 ```
 
 ---
